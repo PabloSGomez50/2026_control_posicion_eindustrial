@@ -4,6 +4,8 @@
 #include <stdint.h>
 #include "esp_err.h"
 
+#define INT_LIMIT 512
+
 typedef enum {
     NO_KICK,
     WITH_KICK,
@@ -18,6 +20,7 @@ typedef struct {
     float kp;
     float ki;
     float kd;
+    float ts;
     pid_kick_t kick;
     pid_windup_t windup;
 } pid_params_t;
