@@ -375,7 +375,14 @@ class MainWindow(QtWidgets.QMainWindow):
             xMin=0,
             xMax=WINDOW_SECONDS,
             yMin=-360,
-            yMax=360
+            yMax=360,
+            minYRange=720,
+            maxYRange=720
+        )
+
+        self.plot.setMouseEnabled(
+            x=True,
+            y=False
         )
 
         self.plot.showAxis("right")
@@ -465,7 +472,14 @@ class MainWindow(QtWidgets.QMainWindow):
 
         self.p2.setLimits(
             yMin=-100,
-            yMax=100
+            yMax=100,
+            minYRange=200,
+            maxYRange=200
+        )
+
+        self.p2.setMouseEnabled(
+            x=True,
+            y=False
         )
 
         self.legend.addItem(
@@ -621,6 +635,45 @@ class MainWindow(QtWidgets.QMainWindow):
             )
         )
 
+        # ---------------- Pasos de Referencia ----------------
+
+        ref_steps_layout = QtWidgets.QGridLayout()
+        ref_steps_layout.setSpacing(4)
+
+        step_angles = [10, 45, 90, 180]
+
+        for col, step in enumerate(step_angles):
+
+            btn_plus = QtWidgets.QPushButton(
+                f"+{step}°"
+            )
+
+            btn_plus.clicked.connect(
+                lambda _, s=step:
+                self.step_reference(s)
+            )
+
+            btn_minus = QtWidgets.QPushButton(
+                f"-{step}°"
+            )
+
+            btn_minus.clicked.connect(
+                lambda _, s=-step:
+                self.step_reference(s)
+            )
+
+            ref_steps_layout.addWidget(
+                btn_plus,
+                0,
+                col
+            )
+
+            ref_steps_layout.addWidget(
+                btn_minus,
+                1,
+                col
+            )
+
         # ---------------- Kp ----------------
 
         self.kp_input = self.create_spinbox(
@@ -740,63 +793,71 @@ class MainWindow(QtWidgets.QMainWindow):
             1
         )
 
+        layout_mandar.addLayout(
+            ref_steps_layout,
+            1,
+            0,
+            1,
+            2
+        )
+
         layout_mandar.addWidget(
             self.kp_input,
-            1,
+            2,
             0
         )
 
         layout_mandar.addWidget(
             btn_kp,
-            1,
+            2,
             1
         )
 
         layout_mandar.addWidget(
             self.ki_input,
-            2,
+            3,
             0
         )
 
         layout_mandar.addWidget(
             btn_ki,
-            2,
+            3,
             1
         )
 
         layout_mandar.addWidget(
             self.kd_input,
-            3,
+            4,
             0
         )
 
         layout_mandar.addWidget(
             btn_kd,
-            3,
+            4,
             1
         )
 
         layout_mandar.addWidget(
             self.chk_windup,
-            4,
+            5,
             0
         )
 
         layout_mandar.addWidget(
             btn_windup,
-            4,
+            5,
             1
         )
 
         layout_mandar.addWidget(
             self.chk_kick,
-            5,
+            6,
             0
         )
 
         layout_mandar.addWidget(
             btn_kick,
-            5,
+            6,
             1
         )
 
@@ -818,7 +879,7 @@ class MainWindow(QtWidgets.QMainWindow):
 
         layout_mandar.addWidget(
             self.btn_send_all,
-            6,
+            7,
             0,
             1,
             2
@@ -836,7 +897,7 @@ class MainWindow(QtWidgets.QMainWindow):
 
         layout_mandar.addWidget(
             self.btn_start_stop,
-            7,
+            8,
             0
         )
 
@@ -858,7 +919,7 @@ class MainWindow(QtWidgets.QMainWindow):
 
         layout_mandar.addWidget(
             self.btn_reset,
-            7,
+            8,
             1
         )
 
@@ -874,7 +935,7 @@ class MainWindow(QtWidgets.QMainWindow):
 
         layout_mandar.addWidget(
             self.lbl_status,
-            8,
+            9,
             0,
             1,
             2
@@ -1145,6 +1206,28 @@ class MainWindow(QtWidgets.QMainWindow):
         )
 
         self.send_command(command)
+
+    def step_reference(
+        self,
+        delta
+    ):
+
+        new_ref = round(
+            (self.ref_input.value() + delta) % 360.0,
+            3
+        )
+
+        if new_ref >= 360.0:
+            new_ref = 0.0
+
+        self.ref_input.setValue(
+            new_ref
+        )
+
+        self.send_parameter(
+            "ref",
+            new_ref
+        )
 
     def send_all_parameters(self):
 
