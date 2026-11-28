@@ -1,5 +1,6 @@
 #include <stdio.h>
 #include <string.h>
+#include <math.h>
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "freertos/queue.h"
@@ -16,13 +17,17 @@
 #define I2C_MASTER_SCL_IO GPIO_NUM_9
 #define I2C_MASTER_SDA_IO GPIO_NUM_8
 
+#define ERROR_DEADBAND_ENTER    1.0f
+#define ERROR_DEADBAND_EXIT     2.0f
+
+#define DEADZONE_PWM            480
 #define PWM_FREQ                20000
 #define PWM_RES                 LEDC_TIMER_10_BIT
 #define PWM_MAX                 (1 << PWM_RES)
 #define PWM_GPIO                GPIO_NUM_1
 #define IN1_GPIO                GPIO_NUM_2
 #define IN2_GPIO                GPIO_NUM_3
-#define PID_TS                  20 // En ms
+#define PID_TS                  5 // En ms
 
 #define USB_BUFF           256
 
@@ -74,7 +79,7 @@ void task_read_angle(void *params) {
     i2c_device_config_t as5600_cfg = {
         .dev_addr_length = I2C_ADDR_BIT_LEN_7,
         .device_address = AS5600_ADDRESS,
-        .scl_speed_hz = 100000,
+        .scl_speed_hz = 400000,
     };
     i2c_master_dev_handle_t as5600_handle;
 
@@ -89,14 +94,14 @@ void task_read_angle(void *params) {
         if (as5600_get_status((as5600_handle_t)as5600_handle, &status) == ESP_OK && status.md) {
             if (as5600_get_angle((as5600_handle_t)as5600_handle, &angle) == ESP_OK) {
                 degrees = as5600_angle_to_degrees(angle) + 22;
-                if(degrees > 360) degrees -= 360;
+                if(degrees >= 360) degrees -= 360;
             } else {
                 ESP_LOGE(TAG, "Failed to read angle");
             }
         } else {
             ESP_LOGE(TAG, "Invalid status");
         }
-        ESP_LOGI(TAG, "angulo: %f", degrees);
+        // ESP_LOGI(TAG, "angulo: %f", degrees);
         xQueueOverwrite(q_angle, &degrees);
         vTaskDelayUntil(&ticks, pdMS_TO_TICKS(PID_TS));
     }
@@ -108,6 +113,7 @@ void task_pid(void *params) {
         .kp = 0,
         .ki = 0,
         .kd = 0,
+        .ts = (float)PID_TS / 1000.0f,
         .kick = WITH_KICK,
         .windup = WITH_WINDUP,
     };
@@ -145,84 +151,109 @@ void task_pid(void *params) {
     ESP_ERROR_CHECK(l298n_init(pwm_config, &pwm_handle, direction_gpio));
     ESP_ERROR_CHECK(ledc_fade_func_install(0));
 
-    float angle, ref = 0;
-
+    float angle = 0, ref = 0;
+    float angle_prev = 0, angle_unwrapped = 0;
     bool start = false;
+    bool reset_pid = true;
+    bool in_deadband = false;
 
     uart_rx_event_t uart_event;
     uart_transmit_t uart_tx_data;
     
     while(1) {
-        if (xQueueReceive(q_rx_event, &uart_event, 0) == pdTRUE) {
+        TickType_t wait = start ? 0 : portMAX_DELAY;
+        if (xQueueReceive(q_rx_event, &uart_event, wait) == pdTRUE) {
             switch (uart_event.event) {
-                case EVENT_START:
-                start = true;
-                break;
-                case EVENT_STOP:
-                start = false;
-                break;
-                case EVENT_KP:
-                pid_params.kp = uart_event.value;
-                break;
-                case EVENT_KI:
-                pid_params.ki = uart_event.value;
-                break;
-                case EVENT_KD:
-                pid_params.kd = uart_event.value;
-                break;
-                case EVENT_WINDUP:
-                pid_params.windup = (uart_event.value != 0) ? WITH_WINDUP : NO_WINDUP;
-                break;
-                case EVENT_KICK:
-                pid_params.kick = (uart_event.value != 0) ? WITH_KICK : NO_KICK;
-                break;
-                case EVENT_REF:
-                ref = uart_event.value;
-                break;
-                default:
-                ESP_LOGW(TAG, "Unknown event received");
-                break;
+                case EVENT_START:   start = true; reset_pid = true; break;
+                case EVENT_STOP:    start = false; break;
+                case EVENT_KP:      pid_params.kp = uart_event.value; break;
+                case EVENT_KI:      pid_params.ki = uart_event.value; break;
+                case EVENT_KD:      pid_params.kd = uart_event.value; break;
+                case EVENT_WINDUP:  pid_params.windup = (uart_event.value != 0) ? WITH_WINDUP : NO_WINDUP; break;
+                case EVENT_KICK:    pid_params.kick = (uart_event.value != 0) ? WITH_KICK : NO_KICK; break;
+                case EVENT_REF:     ref = uart_event.value; break;
+                default:            ESP_LOGW(TAG, "Unknown event received"); break;
             }
         }
-         
-        if(start) {
-            xQueueReceive(q_angle, &angle, portMAX_DELAY);
-            
-            float error = ref - angle;
-            pid_variables.y_0 = error;
-            
-            if(error > 180.0f) {
-                error -= 360.0f;
-            }
-            else if(error < -180.0f) {
-                error += 360.0f;
-            }
-            
-            pid_variables.e_0 = error;
-            
-            pid_position(pid_params, &pid_variables);
-            
-            if(pid_variables.u < 0) {
-                l298n_change_dir(direction_gpio, COUNTER_CLOCKWISE);
-            }
-            else {
-                l298n_change_dir(direction_gpio, CLOCKWISE);
-            }
-            
-            l298n_set_dc(pwm_handle, abs((int32_t)pid_variables.u));
-            
-            uart_tx_data.ref = ref;
-            uart_tx_data.angle = angle;
-            uart_tx_data.u_control = pid_variables.u;
-            uart_tx_data.is_param = false;
-            xQueueSendToBack(q_tx_data, &uart_tx_data, 0);
-        }
-        else {
+
+        if(!start) {
             l298n_set_dc(pwm_handle, 0);
             l298n_change_dir(direction_gpio, NO_DIRECTION);
-            
-            xQueuePeek(q_rx_event, &uart_event, portMAX_DELAY);
+            continue;
         }
+
+        xQueueReceive(q_angle, &angle, portMAX_DELAY);
+        
+        float error = ref - angle;
+        
+        if(error > 180.0f)       error -= 360.0f;
+        else if(error < -180.0f) error += 360.0f;
+
+        if(reset_pid) {
+            angle_prev = angle;
+            angle_unwrapped = angle;
+            pid_variables.integral_action = 0;
+            pid_variables.e_1 = error;
+            pid_variables.y_1 = angle;
+            in_deadband = false;
+            reset_pid = false;
+        }
+
+        float abs_err = fabsf(error);
+        if (!in_deadband && abs_err <= ERROR_DEADBAND_ENTER) {
+            in_deadband = true;
+        } 
+        else if (in_deadband && abs_err >= ERROR_DEADBAND_EXIT) {
+            in_deadband = false;
+        }
+
+        float d = angle - angle_prev;
+        if(d > 180.0f) d -= 360.0f;
+        else if(d < -180.0f) d += 360.0f;
+        angle_prev = angle;
+        angle_unwrapped += d;
+
+        uint32_t duty = 0;
+
+        if (in_deadband) {
+            // Apagar puente H para evitar calentamiento y conmutación innecesaria
+            l298n_set_dc(pwm_handle, 0);
+            l298n_change_dir(direction_gpio, NO_DIRECTION);
+
+            // Mantener actualizadas las variables de estado derivativas sin acumular integral
+            pid_variables.y_0 = angle_unwrapped;
+            pid_variables.y_1 = angle_unwrapped;
+            pid_variables.e_0 = error;
+            pid_variables.e_1 = error;
+            pid_variables.u   = 0.0f;
+            pid_variables.integral_action = 0.0f;
+        } else {
+            pid_variables.y_0 = angle_unwrapped;
+            pid_variables.e_0 = error;
+
+            pid_position(pid_params, &pid_variables);
+
+            if (pid_variables.u < 0.0f) {
+                l298n_change_dir(direction_gpio, COUNTER_CLOCKWISE);
+            } else {
+                l298n_change_dir(direction_gpio, CLOCKWISE);
+            }
+
+            // Evitar pérdida de resolución por truncamiento antes de escalar
+            float u_abs = fabsf(pid_variables.u);
+            if (u_abs > (float)PWM_MAX) u_abs = (float)PWM_MAX;
+
+            if (u_abs > 0.0f) {
+                duty = DEADZONE_PWM + (uint32_t)(u_abs * (float)(PWM_MAX - DEADZONE_PWM) / (float)PWM_MAX);
+            }
+            l298n_set_dc(pwm_handle, duty);
+        }
+        
+        uart_tx_data.ref = ref;
+        uart_tx_data.angle = angle;
+        uart_tx_data.u_control = duty;
+        uart_tx_data.is_param = false;
+        xQueueSendToBack(q_tx_data, &uart_tx_data, 0);
     }
 }
 
