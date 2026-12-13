@@ -4,7 +4,7 @@
 #include <stdint.h>
 #include "esp_err.h"
 
-#define INT_LIMIT 512
+#define INT_LIMIT 250
 
 typedef enum {
     NO_KICK,

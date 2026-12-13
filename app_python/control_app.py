@@ -37,6 +37,14 @@ UART_READ_TIMEOUT = 0.10
 # La aplicación consume normalmente mucho más rápido de lo que llegan.
 UART_QUEUE_SIZE = 1000
 
+# Valores iniciales alineados con la inicialización del firmware ESP32
+DEFAULT_REF = 0.0
+DEFAULT_KP = 0.0
+DEFAULT_KI = 0.0
+DEFAULT_KD = 0.0
+DEFAULT_WINDUP = True
+DEFAULT_KICK = True
+
 
 # ============================================================
 # EXPRESIONES REGULARES DEL PROTOCOLO
@@ -194,13 +202,13 @@ class MainWindow(QtWidgets.QMainWindow):
         # La GUI lo representa en porcentaje.
         self.last_u_percent = 0.0
 
-        # Parámetros confirmados por el firmware
-        self.kp = None
-        self.ki = None
-        self.kd = None
-        self.windup = None
-        self.kick = None
-        self.firmware_ref = None
+        # Parámetros iniciales sincronizados con el firmware
+        self.kp = DEFAULT_KP
+        self.ki = DEFAULT_KI
+        self.kd = DEFAULT_KD
+        self.windup = DEFAULT_WINDUP
+        self.kick = DEFAULT_KICK
+        self.firmware_ref = DEFAULT_REF
 
         # ----------------------------------------------------
         # DATOS DEL GRÁFICO
@@ -224,6 +232,7 @@ class MainWindow(QtWidgets.QMainWindow):
 
         self.init_menu_ui()
         self.init_plot_ui()
+        self.sync_default_parameters_to_ui()
 
         # ----------------------------------------------------
         # TIMER DE LA GUI
@@ -531,23 +540,23 @@ class MainWindow(QtWidgets.QMainWindow):
         )
 
         self.lbl_param_kp = QtWidgets.QLabel(
-            "Kp: --"
+            f"Kp: {DEFAULT_KP:.3f}"
         )
 
         self.lbl_param_ki = QtWidgets.QLabel(
-            "Ki: --"
+            f"Ki: {DEFAULT_KI:.3f}"
         )
 
         self.lbl_param_kd = QtWidgets.QLabel(
-            "Kd: --"
+            f"Kd: {DEFAULT_KD:.3f}"
         )
 
         self.lbl_param_wu = QtWidgets.QLabel(
-            "Anti Wind-Up: --"
+            f"Anti Wind-Up: {'SÍ' if DEFAULT_WINDUP else 'NO'}"
         )
 
         self.lbl_param_ks = QtWidgets.QLabel(
-            "Kickstart: --"
+            f"Kickstart: {'SÍ' if DEFAULT_KICK else 'NO'}"
         )
 
         labels_left = [
@@ -743,7 +752,7 @@ class MainWindow(QtWidgets.QMainWindow):
             "Activar Anti Wind-Up"
         )
 
-        self.chk_windup.setChecked(True)
+        self.chk_windup.setChecked(DEFAULT_WINDUP)
 
         btn_windup = QtWidgets.QPushButton(
             "Enviar"
@@ -761,10 +770,10 @@ class MainWindow(QtWidgets.QMainWindow):
         # ---------------- Kick ----------------
 
         self.chk_kick = QtWidgets.QCheckBox(
-            "Activar Kickstart"
+            "Activar kickstart"
         )
 
-        self.chk_kick.setChecked(False)
+        self.chk_kick.setChecked(DEFAULT_KICK)
 
         btn_kick = QtWidgets.QPushButton(
             "Enviar"
@@ -995,6 +1004,22 @@ class MainWindow(QtWidgets.QMainWindow):
 
         return spinbox
 
+    def sync_default_parameters_to_ui(self):
+
+        self.kp = DEFAULT_KP
+        self.ki = DEFAULT_KI
+        self.kd = DEFAULT_KD
+        self.windup = DEFAULT_WINDUP
+        self.kick = DEFAULT_KICK
+        self.firmware_ref = DEFAULT_REF
+
+        self.ref_input.setValue(DEFAULT_REF)
+        self.kp_input.setValue(DEFAULT_KP)
+        self.ki_input.setValue(DEFAULT_KI)
+        self.kd_input.setValue(DEFAULT_KD)
+        self.chk_windup.setChecked(DEFAULT_WINDUP)
+        self.chk_kick.setChecked(DEFAULT_KICK)
+
     def update_views(self):
 
         self.p2.setGeometry(
@@ -1072,6 +1097,9 @@ class MainWindow(QtWidgets.QMainWindow):
             self.streaming = False
 
             self.clear_runtime_data()
+
+            if not self.timer.isActive():
+                self.timer.start(20)
 
             # Hilo UART
             self.reader_thread = UARTReader(
@@ -1815,12 +1843,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.last_u_raw = 0.0
         self.last_u_percent = 0.0
 
-        self.kp = None
-        self.ki = None
-        self.kd = None
-        self.windup = None
-        self.kick = None
-        self.firmware_ref = None
+        self.sync_default_parameters_to_ui()
 
         self.update_labels()
 
