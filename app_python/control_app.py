@@ -1,3 +1,4 @@
+import math
 import queue
 import re
 import sys
@@ -13,9 +14,9 @@ from PyQt5 import QtCore, QtGui, QtWidgets
 UART_BAUDRATE = 115200
 BAUD_RATES = ("115200", "230400", "460800", "921600")
 
-# El firmware muestrea cada 20 ms y usa PWM de 10 bits (0..1024).
-CONTROL_PERIOD = 0.020
-WINDOW_SAMPLES = 500
+# El firmware muestrea cada 5 ms y usa PWM de 10 bits (0..1024).
+CONTROL_PERIOD = 0.005
+WINDOW_SAMPLES = 2000
 WINDOW_SECONDS = WINDOW_SAMPLES * CONTROL_PERIOD
 PWM_MAX = 1024.0
 
@@ -23,6 +24,8 @@ UART_READ_TIMEOUT = 0.10
 UART_QUEUE_SIZE = 1000
 GUI_UPDATE_INTERVAL_MS = 20
 PORT_SCAN_INTERVAL_MS = 1000
+SYNC_RETRY_INTERVAL_MS = 350
+SYNC_MAX_ATTEMPTS = 2
 
 DEFAULT_REF = 0.0
 DEFAULT_KP = 0.0
@@ -37,8 +40,25 @@ PARAM_ACK_RE = re.compile(
     rf"^ok\s+(kp|ki|kd|windup|kick|ref):({FLOAT_RE})$",
     re.IGNORECASE,
 )
+PARAMS_ACK_RE = re.compile(
+    rf"^ok\s+params\s+"
+    rf"kp:({FLOAT_RE})\s+"
+    rf"ki:({FLOAT_RE})\s+"
+    rf"kd:({FLOAT_RE})\s+"
+    rf"windup:([01])\s+"
+    rf"kick:([01])\s+"
+    rf"ref:({FLOAT_RE})\s+"
+    rf"state:([01])$",
+    re.IGNORECASE,
+)
 STATE_ACK_RE = re.compile(r"^ok\s+(start|stop)$", re.IGNORECASE)
 MCU_PORT_RE = re.compile(r"(ttyUSB|ttyACM|usbserial|usbmodem)")
+
+OVERLAY_DISCONNECTED_TEXT = (
+    "Microcontrolador no conectado\n"
+    "Seleccione un puerto y presione Conectar para habilitar el gráfico y los controles"
+)
+OVERLAY_SYNCING_TEXT = "Sincronizando parámetros con el microcontrolador..."
 
 
 class UARTReader(threading.Thread):
@@ -89,11 +109,15 @@ class MainWindow(QtWidgets.QMainWindow):
         self.setWindowTitle("Control de Posición PID")
         self.resize(1150, 800)
 
-        self.ser = serial.Serial()
+        self.ser = None
+        self.port_name = ""
         self.rx_queue = queue.Queue(maxsize=UART_QUEUE_SIZE)
         self.reader_thread = None
         self.connected = False
         self.streaming = False
+        self.syncing = False
+        self.synced = False
+        self._sync_attempts = 0
         self._available_ports = None
 
         self.last_ref = 0.0
@@ -118,6 +142,9 @@ class MainWindow(QtWidgets.QMainWindow):
 
         self.timer = QtCore.QTimer(self)
         self.timer.timeout.connect(self.process_uart_and_update_gui)
+
+        self.sync_timer = QtCore.QTimer(self)
+        self.sync_timer.timeout.connect(self._on_sync_timeout)
 
         self.port_scan_timer = QtCore.QTimer(self)
         self.port_scan_timer.timeout.connect(self.auto_refresh_ports)
@@ -160,7 +187,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.btn_connect.clicked.connect(self.toggle_connection)
 
         self.lbl_connection_status = QtWidgets.QLabel()
-        self.set_connection_status("● Desconectado", ok=False)
+        self.set_connection_status("● Desconectado", "disconnected")
 
         layout.addWidget(QtWidgets.QLabel("Puerto:"))
         layout.addWidget(self.combo_port)
@@ -235,10 +262,7 @@ class MainWindow(QtWidgets.QMainWindow):
 
         self.curves = (self.curve_ref, self.curve_ang, self.curve_err, self.curve_u)
 
-        self.plot_overlay = QtWidgets.QLabel(
-            "Microcontrolador no conectado\n"
-            "Seleccione un puerto y presione Conectar para habilitar el gráfico y los controles"
-        )
+        self.plot_overlay = QtWidgets.QLabel(OVERLAY_DISCONNECTED_TEXT)
         self.plot_overlay.setAlignment(QtCore.Qt.AlignCenter)
         self.plot_overlay.setStyleSheet(
             "background-color: rgba(35, 35, 35, 190);"
@@ -382,8 +406,13 @@ class MainWindow(QtWidgets.QMainWindow):
         self.p2.setGeometry(view_box.sceneBoundingRect())
         self.p2.linkedViewChanged(view_box, self.p2.XAxis)
 
-    def set_connection_status(self, text, ok):
-        color = "#27ae60" if ok else "#c0392b"
+    def set_connection_status(self, text, state="disconnected"):
+        colors = {
+            "connected": "#27ae60",
+            "warning": "#d35400",
+            "disconnected": "#c0392b",
+        }
+        color = colors.get(state, "#c0392b")
         self.lbl_connection_status.setText(text)
         self.lbl_connection_status.setStyleSheet(f"color: {color}; font-weight: bold;")
 
@@ -465,13 +494,17 @@ class MainWindow(QtWidgets.QMainWindow):
                 "QPushButton:disabled { background-color: #95a5a6; color: #ecf0f1; }"
             )
 
-        self.plot.setEnabled(self.connected)
-        self.plot_overlay.setVisible(not self.connected)
-        if not self.connected:
+        controls_ready = self.connected and not self.syncing
+        self.plot.setEnabled(controls_ready)
+        self.plot_overlay.setText(
+            OVERLAY_SYNCING_TEXT if self.syncing else OVERLAY_DISCONNECTED_TEXT
+        )
+        self.plot_overlay.setVisible(not controls_ready)
+        if not controls_ready:
             self.plot_overlay.raise_()
 
-        self.group_leidas.setEnabled(self.connected)
-        self.group_mandar.setEnabled(self.connected)
+        self.group_leidas.setEnabled(controls_ready)
+        self.group_mandar.setEnabled(controls_ready)
 
     def toggle_connection(self):
         if self.connected:
@@ -490,25 +523,35 @@ class MainWindow(QtWidgets.QMainWindow):
             )
             return
 
-        try:
-            self.ser.port = port
-            self.ser.baudrate = int(self.combo_baud.currentText())
-            self.ser.bytesize = serial.EIGHTBITS
-            self.ser.parity = serial.PARITY_NONE
-            self.ser.stopbits = serial.STOPBITS_ONE
-            self.ser.timeout = UART_READ_TIMEOUT
-            self.ser.write_timeout = 1.0
-            self.ser.open()
+        if self.reader_thread is not None or self.ser is not None:
+            self.disconnect_serial(send_stop=False)
 
-            # Espera breve por reinicio automático de algunas placas ESP al abrir UART.
+        ser = None
+        try:
+            ser = serial.Serial()
+            ser.port = port
+            ser.baudrate = int(self.combo_baud.currentText())
+            ser.bytesize = serial.EIGHTBITS
+            ser.parity = serial.PARITY_NONE
+            ser.stopbits = serial.STOPBITS_ONE
+            ser.timeout = UART_READ_TIMEOUT
+            ser.write_timeout = 1.0
+            ser.open()
+
+            # Espera breve por estabilización o reinicio automático al abrir UART.
             time.sleep(0.2)
-            self.ser.reset_input_buffer()
-            self.ser.reset_output_buffer()
+            ser.reset_input_buffer()
+            ser.reset_output_buffer()
 
             self.port_scan_timer.stop()
+            self.ser = ser
+            self.port_name = port
             self.connected = True
             self.streaming = False
-            self.clear_runtime_data()
+            self.syncing = True
+            self.synced = False
+            self._sync_attempts = 0
+            self.clear_runtime_data(reset_params=False)
 
             if not self.timer.isActive():
                 self.timer.start(GUI_UPDATE_INTERVAL_MS)
@@ -516,14 +559,31 @@ class MainWindow(QtWidgets.QMainWindow):
             self.reader_thread = UARTReader(self.ser, self.rx_queue)
             self.reader_thread.start()
 
-            self.set_streaming_state(False, "Conectado - Control detenido")
-            self.set_connection_status(f"● Conectado a {port}", ok=True)
+            self.set_streaming_state(False, "Sincronizando parámetros...")
+            self.set_connection_status(f"● Sincronizando {port}...", "warning")
             self.update_connection_ui_state()
+
+            # Limpia una posible línea parcial en el buffer RX del ESP32 antes de pedir parámetros.
+            try:
+                self.ser.write(b"\n")
+            except (serial.SerialException, OSError) as exc:
+                self.handle_serial_error(str(exc))
+                return
+
+            self._request_params_sync()
+            if self.connected and self.syncing:
+                self.sync_timer.start(SYNC_RETRY_INTERVAL_MS)
         except Exception as exc:
             self.connected = False
             self.streaming = False
-            if self.ser.is_open:
-                self.ser.close()
+            self.syncing = False
+            self.synced = False
+            if ser is not None and ser.is_open:
+                try:
+                    ser.close()
+                except Exception:
+                    pass
+            self.ser = None
             if not self.port_scan_timer.isActive():
                 self.port_scan_timer.start(PORT_SCAN_INTERVAL_MS)
             self.update_connection_ui_state()
@@ -531,28 +591,66 @@ class MainWindow(QtWidgets.QMainWindow):
                 self, "Error de conexión", f"No se pudo abrir el puerto:\n\n{exc}"
             )
 
+    def _request_params_sync(self):
+        if not self.connected or not self.syncing:
+            return
+        self._sync_attempts += 1
+        self.send_command("get")
+
+    def _on_sync_timeout(self):
+        if not self.connected or not self.syncing:
+            self.sync_timer.stop()
+            return
+
+        if self._sync_attempts < SYNC_MAX_ATTEMPTS:
+            self._request_params_sync()
+            return
+
+        self.sync_timer.stop()
+        self.syncing = False
+        self.synced = False
+        self.set_streaming_state(False, "Conectado - Sin sincronizar parámetros")
+        self.set_connection_status(
+            f"● Conectado a {self.port_name} (sin sincronizar)", "warning"
+        )
+        self.update_labels()
+        self.update_connection_ui_state()
+        QtWidgets.QMessageBox.warning(
+            self,
+            "Sincronización de parámetros",
+            "No se pudieron leer los parámetros actuales del microcontrolador.\n\n"
+            "Los valores mostrados pueden no coincidir con los del dispositivo.",
+        )
+
     def disconnect_serial(self, send_stop=True):
+        self.sync_timer.stop()
         self.timer.stop()
 
-        if send_stop and self.connected and self.ser.is_open:
-            try:
-                self.send_command("stop")
-                self.ser.flush()
-            except Exception:
-                pass
+        ser = self.ser
+        was_connected = self.connected
 
         self.streaming = False
         self.connected = False
+        self.syncing = False
+        self.synced = False
+
+        if send_stop and was_connected and ser is not None and ser.is_open:
+            try:
+                ser.write(b"stop\n")
+                ser.flush()
+            except Exception:
+                pass
 
         if self.reader_thread is not None:
             self.reader_thread.stop()
 
         # Cerrar el puerto antes del join desbloquea readline().
-        if self.ser.is_open:
+        if ser is not None and ser.is_open:
             try:
-                self.ser.close()
+                ser.close()
             except Exception:
                 pass
+        self.ser = None
 
         if self.reader_thread is not None:
             self.reader_thread.join(timeout=0.5)
@@ -563,14 +661,14 @@ class MainWindow(QtWidgets.QMainWindow):
     def reset_app(self):
         self.disconnect_serial(send_stop=True)
         self.set_streaming_state(False, "Sin conexión")
-        self.set_connection_status("● Desconectado", ok=False)
-        self.clear_runtime_data()
+        self.set_connection_status("● Desconectado", "disconnected")
+        self.clear_runtime_data(reset_params=True)
         self.refresh_ports(force=True)
         if not self.port_scan_timer.isActive():
             self.port_scan_timer.start(PORT_SCAN_INTERVAL_MS)
 
     def send_command(self, command):
-        if not self.connected or not self.ser.is_open:
+        if not self.connected or self.ser is None or not self.ser.is_open:
             return False
 
         try:
@@ -620,6 +718,19 @@ class MainWindow(QtWidgets.QMainWindow):
             self.handle_serial_error(line.split(":", 1)[1])
             return
 
+        params_match = PARAMS_ACK_RE.match(line)
+        if params_match:
+            self.apply_synced_parameters(
+                kp=float(params_match.group(1)),
+                ki=float(params_match.group(2)),
+                kd=float(params_match.group(3)),
+                windup=params_match.group(4) == "1",
+                kick=params_match.group(5) == "1",
+                ref=float(params_match.group(6)),
+                running=params_match.group(7) == "1",
+            )
+            return
+
         state_match = STATE_ACK_RE.match(line)
         if state_match:
             active = state_match.group(1).lower() == "start"
@@ -646,6 +757,28 @@ class MainWindow(QtWidgets.QMainWindow):
             self.last_angle = angle
             self.last_error = error
             self.last_u_percent = u_percent
+
+    def apply_synced_parameters(self, kp, ki, kd, windup, kick, ref, running):
+        if not all(math.isfinite(val) for val in (kp, ki, kd, ref)):
+            return
+
+        self.sync_timer.stop()
+        self.syncing = False
+        self.synced = True
+
+        self.update_parameter("kp", kp)
+        self.update_parameter("ki", ki)
+        self.update_parameter("kd", kd)
+        self.update_parameter("windup", 1 if windup else 0)
+        self.update_parameter("kick", 1 if kick else 0)
+        self.update_parameter("ref", ref)
+
+        self.set_streaming_state(
+            running, "Control activo" if running else "Conectado - Control detenido"
+        )
+        self.set_connection_status(f"● Conectado a {self.port_name}", "connected")
+        self.update_labels()
+        self.update_connection_ui_state()
 
     def update_parameter(self, parameter, value):
         if parameter in self._numeric_params:
@@ -712,7 +845,7 @@ class MainWindow(QtWidgets.QMainWindow):
             except queue.Empty:
                 break
 
-    def clear_runtime_data(self):
+    def clear_runtime_data(self, reset_params=True):
         self.clear_rx_queue()
         self.rx_data_pending = []
         self.plot_data.fill(np.nan)
@@ -722,14 +855,19 @@ class MainWindow(QtWidgets.QMainWindow):
         self.last_error = 0.0
         self.last_u_percent = 0.0
 
-        self.sync_default_parameters_to_ui()
+        if reset_params:
+            self.sync_default_parameters_to_ui()
         self.update_labels()
         self.refresh_curves()
 
     def handle_serial_error(self, message):
+        if not self.connected and self.ser is None:
+            return
+
         self.disconnect_serial(send_stop=False)
         self.set_streaming_state(False, "Error de comunicación")
-        self.set_connection_status("● Error de comunicación", ok=False)
+        self.set_connection_status("● Error de comunicación", "disconnected")
+        self.update_labels()
         self.refresh_ports(force=True)
         if not self.port_scan_timer.isActive():
             self.port_scan_timer.start(PORT_SCAN_INTERVAL_MS)
